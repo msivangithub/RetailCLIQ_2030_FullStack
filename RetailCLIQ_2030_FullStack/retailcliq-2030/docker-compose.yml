@@ -1,0 +1,33 @@
+# Optional: SQL Server + API (serving the built React app) in containers.
+#   docker compose up -d db          # start SQL Server
+#   (cd client && npm ci && npm run build)
+#   docker compose run --rm api npm run db:setup
+#   docker compose up -d api         # http://localhost:4000
+services:
+  db:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "YourStrong!Passw0rd"
+      TZ: Asia/Kolkata
+    ports: ["1433:1433"]
+    volumes: ["mssql:/var/opt/mssql"]
+  api:
+    image: node:20-alpine
+    working_dir: /app/server
+    command: sh -c "npm ci --omit=dev && node src/server.js"
+    environment:
+      NODE_ENV: development
+      PORT: 4000
+      DB_SERVER: db
+      DB_USER: sa
+      DB_PASSWORD: "YourStrong!Passw0rd"
+      DB_TRUST_CERT: "true"
+      JWT_SECRET: "change-me-to-a-long-random-secret-of-at-least-32-chars"
+      EXPOSE_DEMO_LOGINS: "true"
+      TZ: Asia/Kolkata
+    ports: ["4000:4000"]
+    volumes: [".:/app"]
+    depends_on: [db]
+volumes:
+  mssql: {}

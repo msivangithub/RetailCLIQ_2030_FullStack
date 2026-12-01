@@ -1,0 +1,250 @@
+/* =====================================================================
+   TENANT database — retail core schema (demo / green-field).
+   One database per tenant. Run with:  sqlcmd -d <TenantDb> -i ...
+   EXISTING RetailCLIQ databases: you do NOT need these core.* tables —
+   re-point the dash.vw_* views (12_*) to InvTransaction, Itemmaster,
+   T_AccountDetails etc. using database/mapping/20_map_existing_retailcliq.sql.
+   ===================================================================== */
+SET NOCOUNT ON;
+GO
+IF SCHEMA_ID('core') IS NULL EXEC('CREATE SCHEMA core');
+GO
+/* ---------- masters ---------- */
+IF OBJECT_ID('core.Branch') IS NULL
+CREATE TABLE core.Branch(
+  BranchId INT NOT NULL CONSTRAINT PK_Branch PRIMARY KEY,
+  BranchCode NVARCHAR(20) NOT NULL CONSTRAINT UQ_Branch_Code UNIQUE,
+  Name NVARCHAR(60) NOT NULL, Area NVARCHAR(60) NULL, Address NVARCHAR(200) NULL, City NVARCHAR(60) NULL,
+  SqFt INT NOT NULL, OpenedOn DATE NOT NULL, FootfallSource NVARCHAR(40) NOT NULL DEFAULT('Door sensor (IR)'),
+  FootfallLastReadingAt DATETIME2(0) NULL, BaseDailySales DECIMAL(18,2) NULL, GrowthRate DECIMAL(9,4) NULL, IsActive BIT NOT NULL DEFAULT(1));
+IF OBJECT_ID('core.Division') IS NULL
+CREATE TABLE core.Division(DivisionId INT NOT NULL CONSTRAINT PK_Division PRIMARY KEY, Name NVARCHAR(40) NOT NULL);
+IF OBJECT_ID('core.Item') IS NULL
+CREATE TABLE core.Item(
+  ItemId INT NOT NULL CONSTRAINT PK_Item PRIMARY KEY, ItemCode NVARCHAR(30) NOT NULL CONSTRAINT UQ_Item_Code UNIQUE,
+  ItemName NVARCHAR(100) NOT NULL, Brand NVARCHAR(60) NOT NULL, DivisionId INT NOT NULL REFERENCES core.Division(DivisionId),
+  Mrp DECIMAL(18,2) NOT NULL, CostRate DECIMAL(18,4) NOT NULL, Hsn NVARCHAR(10) NOT NULL DEFAULT('6204'), GstRate DECIMAL(5,2) NOT NULL DEFAULT(5),
+  CreatedOn DATE NOT NULL, IsActive BIT NOT NULL DEFAULT(1));
+IF OBJECT_ID('core.Customer') IS NULL
+CREATE TABLE core.Customer(
+  CustomerId INT NOT NULL CONSTRAINT PK_Customer PRIMARY KEY, CustomerCode NVARCHAR(20) NOT NULL, Name NVARCHAR(120) NOT NULL,
+  CustomerType NVARCHAR(20) NOT NULL,           -- Dealer | Direct | Member
+  Location NVARCHAR(60) NULL, Mobile NVARCHAR(20) NULL, Email NVARCHAR(150) NULL, Gstin NVARCHAR(20) NULL,
+  CreditLimit DECIMAL(18,2) NOT NULL DEFAULT(0), LoyaltyPoints INT NOT NULL DEFAULT(0), HomeBranchId INT NULL REFERENCES core.Branch(BranchId),
+  SmsConsent BIT NOT NULL DEFAULT(0), WhatsAppConsent BIT NOT NULL DEFAULT(0), EmailConsent BIT NOT NULL DEFAULT(0), CreatedOn DATE NOT NULL);
+IF OBJECT_ID('core.Supplier') IS NULL
+CREATE TABLE core.Supplier(
+  SupplierId INT NOT NULL CONSTRAINT PK_Supplier PRIMARY KEY, SupplierCode NVARCHAR(20) NOT NULL, Name NVARCHAR(120) NOT NULL,
+  SupplierType NVARCHAR(20) NOT NULL, City NVARCHAR(60) NULL, Mobile NVARCHAR(20) NULL, Email NVARCHAR(150) NULL, Gstin NVARCHAR(20) NULL,
+  LeadDays INT NOT NULL DEFAULT(10), MainDivisionId INT NULL, CreatedOn DATE NOT NULL);
+IF OBJECT_ID('core.Employee') IS NULL
+CREATE TABLE core.Employee(
+  EmployeeId INT NOT NULL CONSTRAINT PK_Employee PRIMARY KEY, EmpCode NVARCHAR(20) NOT NULL, Name NVARCHAR(120) NOT NULL,
+  BranchId INT NULL REFERENCES core.Branch(BranchId), Department NVARCHAR(40) NOT NULL, Designation NVARCHAR(60) NOT NULL, Section NVARCHAR(40) NULL,
+  ShiftCode NVARCHAR(20) NOT NULL, EmploymentType NVARCHAR(20) NOT NULL, MonthlySalary DECIMAL(18,2) NOT NULL, JoinDate DATE NOT NULL,
+  LoginName NVARCHAR(100) NULL, IsActive BIT NOT NULL DEFAULT(1), ExitDate DATE NULL);
+IF OBJECT_ID('core.LedgerAccount') IS NULL
+CREATE TABLE core.LedgerAccount(AccountId INT NOT NULL CONSTRAINT PK_LedgerAccount PRIMARY KEY, GroupName NVARCHAR(60) NOT NULL, Name NVARCHAR(100) NOT NULL,
+  Nature NVARCHAR(10) NOT NULL, OpeningBalance DECIMAL(18,2) NOT NULL DEFAULT(0));   -- Nature: Asset | Liability | Income | Expense | Equity
+IF OBJECT_ID('core.FestivalCalendar') IS NULL
+CREATE TABLE core.FestivalCalendar(FestDate DATE NOT NULL CONSTRAINT PK_Fest PRIMARY KEY, Name NVARCHAR(60) NOT NULL, Lift DECIMAL(6,3) NOT NULL, WidthDays INT NOT NULL);
+GO
+/* ---------- sales ---------- */
+IF OBJECT_ID('core.SalesDaily') IS NULL
+CREATE TABLE core.SalesDaily(      -- daily aggregate per branch (rebuilt from SalesHeader by dash.usp_RebuildSalesDaily)
+  BranchId INT NOT NULL REFERENCES core.Branch(BranchId), BizDate DATE NOT NULL,
+  GrossSales DECIMAL(18,2) NOT NULL, ReturnsValue DECIMAL(18,2) NOT NULL, CashDiscount DECIMAL(18,2) NOT NULL, CardDiscount DECIMAL(18,2) NOT NULL,
+  MarkdownValue DECIMAL(18,2) NOT NULL, Bills INT NOT NULL, Units INT NOT NULL, Cogs DECIMAL(18,2) NOT NULL, Shrinkage DECIMAL(18,2) NOT NULL,
+  Footfall INT NULL, KbSales DECIMAL(18,2) NOT NULL DEFAULT(0), Commission DECIMAL(18,2) NOT NULL DEFAULT(0),
+  CONSTRAINT PK_SalesDaily PRIMARY KEY(BranchId,BizDate));
+IF OBJECT_ID('core.SalesHeader') IS NULL
+CREATE TABLE core.SalesHeader(
+  SalesId BIGINT NOT NULL CONSTRAINT PK_SalesHeader PRIMARY KEY, InvoiceNo NVARCHAR(30) NOT NULL, BranchId INT NOT NULL REFERENCES core.Branch(BranchId),
+  CounterCode NVARCHAR(10) NOT NULL, CashierLogin NVARCHAR(100) NULL, InvoiceAt DATETIME2(0) NOT NULL, CustomerId INT NULL,
+  GrossAmount DECIMAL(18,2) NOT NULL, DiscountAmount DECIMAL(18,2) NOT NULL, NetAmount DECIMAL(18,2) NOT NULL, TaxAmount DECIMAL(18,2) NOT NULL,
+  PaymentMode NVARCHAR(10) NOT NULL, Status NVARCHAR(12) NOT NULL, IsB2B BIT NOT NULL DEFAULT(0));
+IF NOT EXISTS(SELECT 1 FROM sys.indexes WHERE name='IX_SalesHeader_Branch_Date') CREATE INDEX IX_SalesHeader_Branch_Date ON core.SalesHeader(BranchId,InvoiceAt) INCLUDE(NetAmount,Status);
+IF OBJECT_ID('core.SalesLine') IS NULL
+CREATE TABLE core.SalesLine(SalesId BIGINT NOT NULL REFERENCES core.SalesHeader(SalesId), LineNo INT NOT NULL, ItemId INT NOT NULL REFERENCES core.Item(ItemId),
+  Qty DECIMAL(18,3) NOT NULL, Rate DECIMAL(18,4) NOT NULL, Amount DECIMAL(18,2) NOT NULL, GstRate DECIMAL(5,2) NOT NULL, CostRate DECIMAL(18,4) NOT NULL,
+  CONSTRAINT PK_SalesLine PRIMARY KEY(SalesId,LineNo));
+IF OBJECT_ID('core.ChannelDaily') IS NULL
+CREATE TABLE core.ChannelDaily(BizDate DATE NOT NULL, Channel NVARCHAR(20) NOT NULL, NetSales DECIMAL(18,2) NOT NULL, Orders INT NOT NULL, Cancelled INT NOT NULL,
+  CommissionPct DECIMAL(6,4) NOT NULL DEFAULT(0), FeePct DECIMAL(6,4) NOT NULL DEFAULT(0), Settled DECIMAL(18,2) NOT NULL DEFAULT(0), CONSTRAINT PK_ChannelDaily PRIMARY KEY(BizDate,Channel));
+IF OBJECT_ID('core.OnlineOrder') IS NULL
+CREATE TABLE core.OnlineOrder(OrderId INT NOT NULL CONSTRAINT PK_OnlineOrder PRIMARY KEY, OrderNo NVARCHAR(30) NOT NULL, Channel NVARCHAR(20) NOT NULL, OrderDate DATE NOT NULL,
+  CustomerId INT NULL, Items INT NOT NULL, OrderValue DECIMAL(18,2) NOT NULL, PaymentType NVARCHAR(10) NOT NULL, Status NVARCHAR(20) NOT NULL,
+  Carrier NVARCHAR(40) NULL, Awb NVARCHAR(30) NULL, PromisedBy DATE NOT NULL);
+IF OBJECT_ID('core.CounterShift') IS NULL
+CREATE TABLE core.CounterShift(ShiftId INT IDENTITY(1,1) CONSTRAINT PK_CounterShift PRIMARY KEY, BranchId INT NOT NULL REFERENCES core.Branch(BranchId), CounterCode NVARCHAR(10) NOT NULL,
+  CashierLogin NVARCHAR(100) NULL, CashierName NVARCHAR(100) NOT NULL, BizDate DATE NOT NULL, OpenedAt DATETIME2(0) NOT NULL, ClosedAt DATETIME2(0) NULL,
+  Bills INT NOT NULL, Sales DECIMAL(18,2) NOT NULL, Units INT NOT NULL, AddOnBills INT NOT NULL DEFAULT(0), Voids INT NOT NULL, Refunds INT NOT NULL, Overrides INT NOT NULL,
+  ExpectedCash DECIMAL(18,2) NOT NULL, DeclaredCash DECIMAL(18,2) NULL, AvgCheckoutSec INT NOT NULL, AvgQueueSec INT NOT NULL, Target DECIMAL(18,2) NOT NULL,
+  UpiReconciled BIT NOT NULL DEFAULT(0), CardBatchSettled BIT NOT NULL DEFAULT(0));
+IF OBJECT_ID('core.PosException') IS NULL
+CREATE TABLE core.PosException(ExceptionId INT IDENTITY(1,1) CONSTRAINT PK_PosException PRIMARY KEY, BranchId INT NOT NULL, CounterCode NVARCHAR(10) NOT NULL, UserName NVARCHAR(100) NOT NULL,
+  EventAt DATETIME2(0) NOT NULL, ExceptionType NVARCHAR(20) NOT NULL, InvoiceNo NVARCHAR(30) NULL, Amount DECIMAL(18,2) NOT NULL, Reason NVARCHAR(100) NULL, ApprovedBy NVARCHAR(100) NULL);
+IF OBJECT_ID('core.StoreChecklist') IS NULL
+CREATE TABLE core.StoreChecklist(BranchId INT NOT NULL, BizDate DATE NOT NULL, TaskName NVARCHAR(80) NOT NULL, SlaTime NVARCHAR(20) NOT NULL, Status NVARCHAR(10) NOT NULL, DoneAt DATETIME2(0) NULL,
+  CONSTRAINT PK_StoreChecklist PRIMARY KEY(BranchId,BizDate,TaskName));
+IF OBJECT_ID('core.OpsDaily') IS NULL
+CREATE TABLE core.OpsDaily(BizDate DATE NOT NULL, BranchId INT NOT NULL, Particular NVARCHAR(60) NOT NULL, SortOrder INT NOT NULL, TCount INT NOT NULL, TValue DECIMAL(18,2) NOT NULL,
+  CONSTRAINT PK_OpsDaily PRIMARY KEY(BizDate,BranchId,Particular));
+GO
+/* ---------- inventory ---------- */
+IF OBJECT_ID('core.StockPosition') IS NULL
+CREATE TABLE core.StockPosition(BranchId INT NOT NULL REFERENCES core.Branch(BranchId), ItemId INT NOT NULL REFERENCES core.Item(ItemId),
+  OnHandQty DECIMAL(18,3) NOT NULL, ReservedQty DECIMAL(18,3) NOT NULL DEFAULT(0), Sold30Qty DECIMAL(18,3) NOT NULL, LastSaleDate DATE NULL, FirstReceiptDate DATE NOT NULL,
+  CONSTRAINT PK_StockPosition PRIMARY KEY(BranchId,ItemId));
+IF OBJECT_ID('core.StockLedger') IS NULL
+CREATE TABLE core.StockLedger(EntryId BIGINT IDENTITY(1,1) CONSTRAINT PK_StockLedger PRIMARY KEY, BranchId INT NOT NULL, ItemId INT NOT NULL, EntryDate DATE NOT NULL,
+  DocType NVARCHAR(30) NOT NULL, DocNo NVARCHAR(30) NOT NULL, Party NVARCHAR(120) NULL, InQty DECIMAL(18,3) NOT NULL, OutQty DECIMAL(18,3) NOT NULL);
+IF NOT EXISTS(SELECT 1 FROM sys.indexes WHERE name='IX_StockLedger_Item') CREATE INDEX IX_StockLedger_Item ON core.StockLedger(ItemId,BranchId,EntryDate);
+IF OBJECT_ID('core.SizeAvailability') IS NULL
+CREATE TABLE core.SizeAvailability(DivisionId INT NOT NULL, SizeCode NVARCHAR(5) NOT NULL, AvailablePct DECIMAL(6,2) NOT NULL, CONSTRAINT PK_SizeAv PRIMARY KEY(DivisionId,SizeCode));
+IF OBJECT_ID('core.StockCount') IS NULL
+CREATE TABLE core.StockCount(CountId INT NOT NULL CONSTRAINT PK_StockCount PRIMARY KEY, BranchId INT NOT NULL, CountDate DATE NOT NULL, CountType NVARCHAR(40) NOT NULL, Status NVARCHAR(20) NOT NULL);
+IF OBJECT_ID('core.StockCountLine') IS NULL
+CREATE TABLE core.StockCountLine(CountId INT NOT NULL REFERENCES core.StockCount(CountId), ItemId INT NOT NULL, SystemQty DECIMAL(18,3) NOT NULL, CountedQty DECIMAL(18,3) NOT NULL,
+  CONSTRAINT PK_StockCountLine PRIMARY KEY(CountId,ItemId));
+IF OBJECT_ID('core.StockTransferRequest') IS NULL
+CREATE TABLE core.StockTransferRequest(TransferId INT IDENTITY(1,1) CONSTRAINT PK_STR PRIMARY KEY, TransferNo NVARCHAR(30) NOT NULL, FromBranchId INT NOT NULL, ToBranchId INT NOT NULL,
+  ItemId INT NOT NULL, Qty DECIMAL(18,3) NOT NULL, Status NVARCHAR(20) NOT NULL, ApprovalNo NVARCHAR(30) NULL, CreatedAt DATETIME2(0) NOT NULL DEFAULT(SYSUTCDATETIME()));
+IF OBJECT_ID('core.StockAdjustment') IS NULL
+CREATE TABLE core.StockAdjustment(AdjustmentId INT IDENTITY(1,1) CONSTRAINT PK_StockAdj PRIMARY KEY, BranchId INT NOT NULL, ItemId INT NULL, Qty DECIMAL(18,3) NOT NULL, Value DECIMAL(18,2) NOT NULL,
+  Reason NVARCHAR(200) NULL, Status NVARCHAR(20) NOT NULL, ApprovalNo NVARCHAR(30) NULL, CreatedAt DATETIME2(0) NOT NULL DEFAULT(SYSUTCDATETIME()));
+GO
+/* ---------- procurement ---------- */
+IF OBJECT_ID('core.PurchaseRequisition') IS NULL
+CREATE TABLE core.PurchaseRequisition(PrId INT IDENTITY(1,1) CONSTRAINT PK_PR PRIMARY KEY, PrNo NVARCHAR(30) NOT NULL, BranchId INT NULL, DivisionId INT NULL, PrDate DATE NOT NULL,
+  Lines INT NOT NULL, Value DECIMAL(18,2) NOT NULL, RequestedBy NVARCHAR(100) NOT NULL, Status NVARCHAR(30) NOT NULL, PayloadJson NVARCHAR(MAX) NULL);
+IF OBJECT_ID('core.PurchaseOrder') IS NULL
+CREATE TABLE core.PurchaseOrder(PoId INT NOT NULL CONSTRAINT PK_PO PRIMARY KEY, PoNo NVARCHAR(30) NOT NULL, SupplierId INT NOT NULL REFERENCES core.Supplier(SupplierId),
+  BranchId INT NULL, PoDate DATE NOT NULL, DueDate DATE NOT NULL, Status NVARCHAR(30) NOT NULL);
+IF OBJECT_ID('core.PurchaseOrderLine') IS NULL
+CREATE TABLE core.PurchaseOrderLine(PoId INT NOT NULL REFERENCES core.PurchaseOrder(PoId), LineNo INT NOT NULL, ItemId INT NOT NULL, OrderedQty DECIMAL(18,3) NOT NULL,
+  ReceivedQty DECIMAL(18,3) NOT NULL, Rate DECIMAL(18,4) NOT NULL, CONSTRAINT PK_POL PRIMARY KEY(PoId,LineNo));
+IF OBJECT_ID('core.Grn') IS NULL
+CREATE TABLE core.Grn(GrnId INT NOT NULL CONSTRAINT PK_Grn PRIMARY KEY, GrnNo NVARCHAR(30) NOT NULL, PoId INT NULL, SupplierId INT NOT NULL, GrnDate DATE NOT NULL,
+  Value DECIMAL(18,2) NOT NULL, MatchStatus NVARCHAR(30) NOT NULL, IsPosted BIT NOT NULL);
+IF OBJECT_ID('core.SupplierPerformance') IS NULL
+CREATE TABLE core.SupplierPerformance(SupplierId INT NOT NULL, MonthStart DATE NOT NULL, DeliveriesDue INT NOT NULL, OnTime INT NOT NULL, InFull INT NOT NULL,
+  PurchaseValue DECIMAL(18,2) NOT NULL, ReturnValue DECIMAL(18,2) NOT NULL, Ppv DECIMAL(18,2) NOT NULL, AvgMarginPct DECIMAL(6,4) NOT NULL,
+  CONSTRAINT PK_SupPerf PRIMARY KEY(SupplierId,MonthStart));
+IF OBJECT_ID('core.PurchasePriceHistory') IS NULL
+CREATE TABLE core.PurchasePriceHistory(SupplierId INT NOT NULL, MonthStart DATE NOT NULL, AvgLandedCost DECIMAL(18,4) NOT NULL, ReferenceCost DECIMAL(18,4) NOT NULL,
+  CONSTRAINT PK_PPH PRIMARY KEY(SupplierId,MonthStart));
+IF OBJECT_ID('core.PurchaseDaily') IS NULL
+CREATE TABLE core.PurchaseDaily(BranchId INT NOT NULL, BizDate DATE NOT NULL, Amount DECIMAL(18,2) NOT NULL, Qty INT NOT NULL, Discount DECIMAL(18,2) NOT NULL,
+  CONSTRAINT PK_PurchaseDaily PRIMARY KEY(BranchId,BizDate));
+GO
+/* ---------- warehouse ---------- */
+IF OBJECT_ID('core.WmsTask') IS NULL
+CREATE TABLE core.WmsTask(TaskId INT IDENTITY(1,1) CONSTRAINT PK_WmsTask PRIMARY KEY, TaskNo NVARCHAR(20) NOT NULL, TaskType NVARCHAR(20) NOT NULL, Location NVARCHAR(20) NOT NULL,
+  Lines INT NOT NULL, CreatedAt DATETIME2(0) NOT NULL, DueAt DATETIME2(0) NOT NULL, Status NVARCHAR(20) NOT NULL);
+IF OBJECT_ID('core.WarehouseZone') IS NULL
+CREATE TABLE core.WarehouseZone(ZoneName NVARCHAR(60) NOT NULL CONSTRAINT PK_WhZone PRIMARY KEY, Bins INT NOT NULL, UsedBins INT NOT NULL);
+IF OBJECT_ID('core.Shipment') IS NULL
+CREATE TABLE core.Shipment(Awb NVARCHAR(30) NOT NULL CONSTRAINT PK_Shipment PRIMARY KEY, RefNo NVARCHAR(30) NOT NULL, Carrier NVARCHAR(40) NOT NULL, ShipDate DATE NOT NULL,
+  Boxes INT NOT NULL, WeightKg DECIMAL(9,2) NOT NULL, Destination NVARCHAR(60) NOT NULL, Status NVARCHAR(40) NOT NULL, Eta DATE NULL, CostAmount DECIMAL(18,2) NOT NULL DEFAULT(0));
+GO
+/* ---------- finance ---------- */
+IF OBJECT_ID('core.Voucher') IS NULL
+CREATE TABLE core.Voucher(VoucherId BIGINT IDENTITY(1,1) CONSTRAINT PK_Voucher PRIMARY KEY, VoucherType NVARCHAR(30) NOT NULL, VoucherNo NVARCHAR(30) NOT NULL, VoucherDate DATE NOT NULL,
+  AccountId INT NOT NULL REFERENCES core.LedgerAccount(AccountId), Debit DECIMAL(18,2) NOT NULL, Credit DECIMAL(18,2) NOT NULL, BranchId INT NULL, Narration NVARCHAR(200) NULL, CreatedBy NVARCHAR(100) NULL);
+IF NOT EXISTS(SELECT 1 FROM sys.indexes WHERE name='IX_Voucher_Account') CREATE INDEX IX_Voucher_Account ON core.Voucher(AccountId,VoucherDate);
+IF OBJECT_ID('core.PartyTxn') IS NULL       -- sub-ledger for customers (C) and suppliers (S)
+CREATE TABLE core.PartyTxn(TxnId BIGINT IDENTITY(1,1) CONSTRAINT PK_PartyTxn PRIMARY KEY, PartyType CHAR(1) NOT NULL, PartyId INT NOT NULL, TxnDate DATE NOT NULL, DueDate DATE NULL,
+  DocType NVARCHAR(30) NOT NULL, DocNo NVARCHAR(30) NOT NULL, BranchId INT NULL, Gross DECIMAL(18,2) NOT NULL DEFAULT(0), Discount DECIMAL(18,2) NOT NULL DEFAULT(0), Gst DECIMAL(18,2) NOT NULL DEFAULT(0),
+  Debit DECIMAL(18,2) NOT NULL, Credit DECIMAL(18,2) NOT NULL);
+IF NOT EXISTS(SELECT 1 FROM sys.indexes WHERE name='IX_PartyTxn_Party') CREATE INDEX IX_PartyTxn_Party ON core.PartyTxn(PartyType,PartyId,TxnDate);
+IF OBJECT_ID('core.BankStatementLine') IS NULL
+CREATE TABLE core.BankStatementLine(LineId INT IDENTITY(1,1) CONSTRAINT PK_BankLine PRIMARY KEY, BankAccountId INT NOT NULL, TxnDate DATE NOT NULL, Description NVARCHAR(200) NOT NULL,
+  Amount DECIMAL(18,2) NOT NULL, MatchStatus NVARCHAR(20) NOT NULL, MatchConfidence INT NULL, VoucherNo NVARCHAR(30) NULL);
+IF OBJECT_ID('core.CloseChecklist') IS NULL
+CREATE TABLE core.CloseChecklist(PeriodMonth DATE NOT NULL, Item NVARCHAR(80) NOT NULL, Metric DECIMAL(18,2) NOT NULL, Status NVARCHAR(10) NOT NULL, CONSTRAINT PK_Close PRIMARY KEY(PeriodMonth,Item));
+IF OBJECT_ID('core.Budget') IS NULL
+CREATE TABLE core.Budget(BranchId INT NOT NULL, MonthStart DATE NOT NULL, NetSalesBudget DECIMAL(18,2) NOT NULL, PurchaseBudget DECIMAL(18,2) NOT NULL, CONSTRAINT PK_Budget PRIMARY KEY(BranchId,MonthStart));
+GO
+/* ---------- tax ---------- */
+IF OBJECT_ID('core.GstReturn') IS NULL
+CREATE TABLE core.GstReturn(PeriodMonth DATE NOT NULL CONSTRAINT PK_GstReturn PRIMARY KEY, Gstr1FiledOn DATE NULL, Gstr3bFiledOn DATE NULL, TaxPaid DECIMAL(18,2) NOT NULL, IsLate BIT NOT NULL);
+IF OBJECT_ID('core.EInvoice') IS NULL
+CREATE TABLE core.EInvoice(InvoiceNo NVARCHAR(30) NOT NULL CONSTRAINT PK_EInvoice PRIMARY KEY, InvoiceDate DATE NOT NULL, CustomerId INT NOT NULL, Value DECIMAL(18,2) NOT NULL,
+  Irn NVARCHAR(80) NULL, AckNo NVARCHAR(30) NULL, Status NVARCHAR(20) NOT NULL, ErrorText NVARCHAR(200) NULL);
+IF OBJECT_ID('core.EWayBill') IS NULL
+CREATE TABLE core.EWayBill(EwbNo NVARCHAR(20) NOT NULL CONSTRAINT PK_EWB PRIMARY KEY, DocNo NVARCHAR(30) NOT NULL, VehicleNo NVARCHAR(20) NOT NULL, DistanceKm INT NOT NULL, ValidUntil DATETIME2(0) NOT NULL);
+IF OBJECT_ID('core.ItcRecon') IS NULL
+CREATE TABLE core.ItcRecon(SupplierId INT NOT NULL, PeriodMonth DATE NOT NULL, ItcBooks DECIMAL(18,2) NOT NULL, Itc2B DECIMAL(18,2) NOT NULL, Note NVARCHAR(100) NULL, CONSTRAINT PK_ItcRecon PRIMARY KEY(SupplierId,PeriodMonth));
+IF OBJECT_ID('core.ComplianceCalendar') IS NULL
+CREATE TABLE core.ComplianceCalendar(ObligationId INT IDENTITY(1,1) CONSTRAINT PK_CompCal PRIMARY KEY, Obligation NVARCHAR(100) NOT NULL, Jurisdiction NVARCHAR(60) NOT NULL, DueDate DATE NOT NULL,
+  Owner NVARCHAR(100) NULL, Status NVARCHAR(20) NOT NULL);
+GO
+/* ---------- workforce ---------- */
+IF OBJECT_ID('core.Attendance') IS NULL
+CREATE TABLE core.Attendance(EmployeeId INT NOT NULL REFERENCES core.Employee(EmployeeId), WorkDate DATE NOT NULL, Status CHAR(1) NOT NULL,   -- P present, L late, A absent, W week-off
+  InTime TIME(0) NULL, OutTime TIME(0) NULL, LateMinutes INT NOT NULL DEFAULT(0), CONSTRAINT PK_Attendance PRIMARY KEY(EmployeeId,WorkDate));
+IF OBJECT_ID('core.PayrollLine') IS NULL
+CREATE TABLE core.PayrollLine(EmployeeId INT NOT NULL, PayMonth DATE NOT NULL, Salary DECIMAL(18,2) NOT NULL, Overtime DECIMAL(18,2) NOT NULL, Incentive DECIMAL(18,2) NOT NULL,
+  Pf DECIMAL(18,2) NOT NULL, Esi DECIMAL(18,2) NOT NULL, Pt DECIMAL(18,2) NOT NULL, Lop DECIMAL(18,2) NOT NULL, CONSTRAINT PK_PayrollLine PRIMARY KEY(EmployeeId,PayMonth));
+IF OBJECT_ID('core.PayrollRun') IS NULL
+CREATE TABLE core.PayrollRun(PayMonth DATE NOT NULL CONSTRAINT PK_PayrollRun PRIMARY KEY, Status NVARCHAR(30) NOT NULL, ChecksPassed INT NOT NULL, ChecksTotal INT NOT NULL, ApprovalNo NVARCHAR(30) NULL);
+IF OBJECT_ID('core.Roster') IS NULL
+CREATE TABLE core.Roster(EmployeeId INT NOT NULL, WorkDate DATE NOT NULL, ShiftCode NVARCHAR(4) NOT NULL, CONSTRAINT PK_Roster PRIMARY KEY(EmployeeId,WorkDate));
+IF OBJECT_ID('core.EmployeeSales') IS NULL
+CREATE TABLE core.EmployeeSales(EmployeeId INT NOT NULL, MonthStart DATE NOT NULL, Sales DECIMAL(18,2) NOT NULL, Bills INT NOT NULL, AddOnBills INT NOT NULL, CONSTRAINT PK_EmpSales PRIMARY KEY(EmployeeId,MonthStart));
+GO
+/* ---------- customer, loyalty, marketing, messaging ---------- */
+IF OBJECT_ID('core.CustomerRfm') IS NULL
+CREATE TABLE core.CustomerRfm(CustomerId INT NOT NULL CONSTRAINT PK_CustomerRfm PRIMARY KEY, LastPurchaseDate DATE NULL, Visits12m INT NOT NULL, Value12m DECIMAL(18,2) NOT NULL,
+  ChurnScore DECIMAL(5,4) NOT NULL, Segment NVARCHAR(40) NOT NULL, RefreshedAt DATETIME2(0) NOT NULL DEFAULT(SYSUTCDATETIME()));
+IF OBJECT_ID('core.CohortRetention') IS NULL
+CREATE TABLE core.CohortRetention(CohortMonth DATE NOT NULL, MonthNo INT NOT NULL, CohortSize INT NOT NULL, RetainedPct DECIMAL(6,2) NOT NULL, CONSTRAINT PK_Cohort PRIMARY KEY(CohortMonth,MonthNo));
+IF OBJECT_ID('core.LoyaltyLedger') IS NULL
+CREATE TABLE core.LoyaltyLedger(EntryId BIGINT IDENTITY(1,1) CONSTRAINT PK_LoyaltyLedger PRIMARY KEY, CustomerId INT NOT NULL, EntryDate DATE NOT NULL, EntryType NVARCHAR(10) NOT NULL, Points INT NOT NULL, RefNo NVARCHAR(30) NULL);
+IF OBJECT_ID('core.ConsentEvent') IS NULL
+CREATE TABLE core.ConsentEvent(EventId BIGINT IDENTITY(1,1) CONSTRAINT PK_ConsentEvent PRIMARY KEY, CustomerId INT NOT NULL, Channel NVARCHAR(20) NOT NULL, EventType NVARCHAR(30) NOT NULL, Source NVARCHAR(60) NOT NULL, EventAt DATETIME2(0) NOT NULL);
+IF OBJECT_ID('core.Promotion') IS NULL
+CREATE TABLE core.Promotion(PromoId INT IDENTITY(1,1) CONSTRAINT PK_Promotion PRIMARY KEY, Name NVARCHAR(100) NOT NULL, PromoType NVARCHAR(20) NOT NULL, DivisionId INT NULL, DiscountPct DECIMAL(6,2) NULL,
+  StartDate DATE NOT NULL, EndDate DATE NOT NULL, Status NVARCHAR(20) NOT NULL, BaselineSales DECIMAL(18,2) NOT NULL, ActualSales DECIMAL(18,2) NOT NULL, PromoCost DECIMAL(18,2) NOT NULL,
+  MarginPct DECIMAL(6,4) NOT NULL, Redemptions INT NOT NULL, ApprovalNo NVARCHAR(30) NULL);
+IF OBJECT_ID('core.Campaign') IS NULL
+CREATE TABLE core.Campaign(CampaignId INT IDENTITY(1,1) CONSTRAINT PK_Campaign PRIMARY KEY, Name NVARCHAR(100) NOT NULL, Channel NVARCHAR(30) NOT NULL, Audience NVARCHAR(150) NULL,
+  StartDate DATE NOT NULL, Status NVARCHAR(20) NOT NULL, Spend DECIMAL(18,2) NOT NULL, Reach INT NOT NULL, Clicks INT NOT NULL, Conversions INT NOT NULL, Revenue DECIMAL(18,2) NOT NULL,
+  NewCustomers INT NOT NULL, IsRetailMedia BIT NOT NULL DEFAULT(0), ApprovalNo NVARCHAR(30) NULL);
+IF OBJECT_ID('core.SmsGateway') IS NULL
+CREATE TABLE core.SmsGateway(GatewayId INT IDENTITY(1,1) CONSTRAINT PK_SmsGateway PRIMARY KEY, Name NVARCHAR(80) NOT NULL, CompanyName NVARCHAR(100) NULL, Url NVARCHAR(300) NOT NULL,
+  MessageAttr NVARCHAR(40) NOT NULL, UserAttr NVARCHAR(40) NULL, UserValue NVARCHAR(100) NULL, PasswordAttr NVARCHAR(40) NULL, PasswordValue NVARCHAR(200) NULL,
+  SenderAttr NVARCHAR(40) NULL, SenderValue NVARCHAR(20) NULL, MobileAttr NVARCHAR(40) NOT NULL, CountryCodeAttr NVARCHAR(40) NULL, CountryCodeValue NVARCHAR(10) NULL,
+  ApiAttr NVARCHAR(40) NULL, ApiValue NVARCHAR(200) NULL, PrefixCountryCode BIT NOT NULL DEFAULT(0), DefaultNumbers NVARCHAR(300) NULL, Balance INT NULL, IsActive BIT NOT NULL DEFAULT(1));
+IF OBJECT_ID('core.MailConfig') IS NULL
+CREATE TABLE core.MailConfig(MailConfigId INT IDENTITY(1,1) CONSTRAINT PK_MailConfig PRIMARY KEY, FromAddress NVARCHAR(150) NOT NULL, Host NVARCHAR(100) NOT NULL, Port INT NOT NULL DEFAULT(587),
+  UserName NVARCHAR(150) NULL, PasswordEnc NVARCHAR(400) NULL, IsDefault BIT NOT NULL DEFAULT(0));
+IF OBJECT_ID('core.MessageTemplate') IS NULL
+CREATE TABLE core.MessageTemplate(TemplateId INT IDENTITY(1,1) CONSTRAINT PK_MsgTpl PRIMARY KEY, Name NVARCHAR(80) NOT NULL, Channel NVARCHAR(10) NOT NULL, ScreenName NVARCHAR(60) NOT NULL, Body NVARCHAR(2000) NOT NULL, FieldMapJson NVARCHAR(1000) NULL);
+IF OBJECT_ID('core.SmsLog') IS NULL
+CREATE TABLE core.SmsLog(LogId BIGINT IDENTITY(1,1) CONSTRAINT PK_SmsLog PRIMARY KEY, Mobile NVARCHAR(20) NOT NULL, RecipientName NVARCHAR(120) NULL, SentAt DATETIME2(0) NOT NULL, GatewayName NVARCHAR(80) NOT NULL,
+  TemplateName NVARCHAR(80) NULL, Body NVARCHAR(2000) NULL, Status NVARCHAR(20) NOT NULL, ProviderRef NVARCHAR(100) NULL, Responded BIT NOT NULL DEFAULT(0), SentBy NVARCHAR(100) NULL);
+IF OBJECT_ID('core.AddressBook') IS NULL
+CREATE TABLE core.AddressBook(AddressId INT IDENTITY(1,1) CONSTRAINT PK_AddressBook PRIMARY KEY, AddressType NVARCHAR(20) NOT NULL, SourceType NVARCHAR(20) NOT NULL, Title NVARCHAR(10) NULL,
+  FirstName NVARCHAR(60) NOT NULL, LastName NVARCHAR(60) NULL, Company NVARCHAR(120) NULL, JobTitle NVARCHAR(60) NULL, Email NVARCHAR(150) NULL, OfficePhone NVARCHAR(30) NULL,
+  Mobile NVARCHAR(20) NULL, Address NVARCHAR(300) NULL, City NVARCHAR(60) NULL, State NVARCHAR(60) NULL, Country NVARCHAR(60) NULL, DateOfBirth DATE NULL, MemorableDate DATE NULL,
+  Reference NVARCHAR(100) NULL, ServiceMode NVARCHAR(20) NULL, CreatedAt DATETIME2(0) NOT NULL DEFAULT(SYSUTCDATETIME()));
+GO
+/* ---------- service, risk, ESG ---------- */
+IF OBJECT_ID('core.ServiceCase') IS NULL
+CREATE TABLE core.ServiceCase(CaseId INT NOT NULL CONSTRAINT PK_ServiceCase PRIMARY KEY, CaseNo NVARCHAR(20) NOT NULL, CaseType NVARCHAR(20) NOT NULL, Reason NVARCHAR(60) NOT NULL, BranchId INT NOT NULL,
+  Channel NVARCHAR(20) NOT NULL, OpenedAt DATETIME2(0) NOT NULL, SlaHours INT NOT NULL, Status NVARCHAR(20) NOT NULL, ResolvedAt DATETIME2(0) NULL, FirstContactResolved BIT NOT NULL,
+  Csat TINYINT NULL, Value DECIMAL(18,2) NOT NULL DEFAULT(0), CustomerId INT NULL);
+IF OBJECT_ID('core.RiskEvent') IS NULL
+CREATE TABLE core.RiskEvent(EventId INT IDENTITY(1,1) CONSTRAINT PK_RiskEvent PRIMARY KEY, EventType NVARCHAR(60) NOT NULL, Subject NVARCHAR(150) NOT NULL, Severity NVARCHAR(10) NOT NULL,
+  EventDate DATE NOT NULL, Exposure DECIMAL(18,2) NOT NULL, EvidenceJson NVARCHAR(MAX) NULL, ModuleKey NVARCHAR(10) NOT NULL, Status NVARCHAR(20) NOT NULL);
+IF OBJECT_ID('core.Incident') IS NULL
+CREATE TABLE core.Incident(IncidentNo NVARCHAR(20) NOT NULL CONSTRAINT PK_Incident PRIMARY KEY, Title NVARCHAR(150) NOT NULL, Status NVARCHAR(20) NOT NULL, OpenedOn DATE NOT NULL, TimelineJson NVARCHAR(MAX) NULL);
+IF OBJECT_ID('core.RiskRegister') IS NULL
+CREATE TABLE core.RiskRegister(RiskId NVARCHAR(20) NOT NULL CONSTRAINT PK_RiskRegister PRIMARY KEY, Title NVARCHAR(150) NOT NULL, Area NVARCHAR(40) NOT NULL, Likelihood NVARCHAR(10) NOT NULL,
+  Impact NVARCHAR(10) NOT NULL, Control NVARCHAR(200) NULL, Owner NVARCHAR(100) NULL, Status NVARCHAR(20) NOT NULL);
+IF OBJECT_ID('core.EnergyMonthly') IS NULL
+CREATE TABLE core.EnergyMonthly(BranchId INT NOT NULL, MonthStart DATE NOT NULL, Kwh DECIMAL(18,2) NOT NULL, SolarShare DECIMAL(6,4) NOT NULL, WasteKg DECIMAL(18,2) NOT NULL, PackagingKg DECIMAL(18,2) NOT NULL,
+  CONSTRAINT PK_Energy PRIMARY KEY(BranchId,MonthStart));
+GO
